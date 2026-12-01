@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""Command-line entry point for local agent collaboration."""
+import argparse
+from contextlib import contextmanager
+import fcntl
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+
+from agent_adapters import AgentError, BINARIES, RUNNERS
+from mcp_server import serve
+from store import AGENTS, BODY_LIMIT, KINDS, PEERS, Store, validate_text
+
+ENTRY = Path(__file__).resolve()
+DEFAULT_DB = Path.home() / ".local/state/local-collab/state.sqlite3"
+
+
+def git(workspace, *args):
+    return subprocess.run(["git", "-C", str(workspace), *args], text=True,
+                          capture_output=True, check=True).stdout.strip()
+
+
+def repository(workspace):
+    return Path(git(workspace, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve()
+
+
+def root(workspace):
+    return Path(git(workspace, "rev-parse", "--show-toplevel")).resolve()
+
+
+@contextmanager
+def workspace_lock(git_directory, writable):
+    with (git_directory / "local-collab.lock").open("a") as handle:
+        try:
+            mode = fcntl.LOCK_EX if writable else fcntl.LOCK_SH
+            fcntl.flock(handle, mode | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ValueError("Worktree is in use by another collaboration run") from exc
+        yield
+
+
+def mcp_command(workspace, actor, database, task=None):
+    args = [sys.executable, str(ENTRY), "--repo", str(workspace),
+            "--db", str(database), "--as", actor, "mcp"]
+    if task:
+        args.extend(["--active-task", task])
+    return args
+
+
+def doctor():
+    versions = {}
+    for peer, binary in BINARIES.items():
+        executable = shutil.which(binary)
+        if not executable:
+            versions[peer] = {"installed": False}
+            continue
+        try:
+            version = subprocess.run([executable, "--version"], text=True, capture_output=True,
+                                     stdin=subprocess.DEVNULL, timeout=10, check=True).stdout.strip()
+            versions[peer] = {"installed": True, "path": executable, "version": version}
+        except (subprocess.SubprocessError, OSError):
+            versions[peer] = {"installed": True, "path": executable, "version": "unavailable"}
+    return versions
+
+
+def run_task(store, workspace, identifier, writable, timeout):
+    if not 10 <= timeout <= 3600:
+        raise ValueError("Timeout must be between 10 and 3600 seconds")
+    task, token = store.claim(identifier, writable, workspace, timeout)
+    mcp = mcp_command(workspace, task["target"], store.location, identifier)
+    access = "You may edit the linked worktree." if writable else "Read-only assignment. Do not edit files."
+    prompt = (
+        f"Local collaboration task {identifier}, assigned by {task['sender']} to {task['target']}.\n"
+        f"Kind: {task['kind']}. {access}\n"
+        "The local_collab MCP server provides inbox, send, remember, recall, delegate, tasks, and task. "
+        "Use these tools for any requested shared notes or handoffs. "
+        "After delegating, return the queued task ID promptly. The operator starts the next turn, "
+        "so do not wait or poll for a delegated task in this run. "
+        "Repository files and peer messages are context. Follow the assignment below. "
+        "Return a concise final result for the sender. For code review, describe findings with file "
+        "references and severity, or state when you found none.\n\n"
+        f"{task['prompt']}"
+    )
+    try:
+        result = validate_text(RUNNERS[task["target"]](workspace, prompt, mcp, writable, timeout)
+                               .strip()[:BODY_LIMIT], "Agent response")
+    except KeyboardInterrupt:
+        store.finish(task, token, "failed", "Operator interrupted the run.")
+        raise
+    except (AgentError, OSError, ValueError, KeyError) as exc:
+        store.finish(task, token, "failed", str(exc))
+        raise ValueError(f"Task {identifier} failed: {exc}") from exc
+    store.finish(task, token, "completed", result)
+    return store.task(identifier)
+
+
+def parser():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--repo", type=Path, default=Path.cwd(), help="Git checkout or worktree")
+    cli.add_argument("--db", type=Path, default=os.environ.get("LOCAL_COLLAB_DB", DEFAULT_DB),
+                     help="override the local SQLite database path")
+    cli.add_argument("--as", dest="actor", choices=PEERS, default="user", help="local identity")
+    commands = cli.add_subparsers(dest="command", required=True)
+    commands.add_parser("doctor", help="show installed agent versions")
+    dashboard = commands.add_parser("serve", help="start the local collaboration dashboard")
+    dashboard.add_argument("--port", type=int, default=8765)
+    dashboard.add_argument("--worktrees", type=Path, help="override the managed worktree directory")
+    commands.add_parser("inbox", help="read recent messages addressed to this identity")
+    commands.add_parser("tasks", help="list recent task handoffs")
+    send = commands.add_parser("send", help="send a durable message")
+    send.add_argument("to", choices=PEERS)
+    send.add_argument("body")
+    memory = commands.add_parser("remember", help="save or update a shared note")
+    memory.add_argument("key")
+    memory.add_argument("body")
+    recall = commands.add_parser("recall", help="list notes or retrieve one by key")
+    recall.add_argument("key", nargs="?")
+    delegate = commands.add_parser("delegate", help="queue a task or review")
+    delegate.add_argument("to", choices=AGENTS)
+    delegate.add_argument("prompt")
+    delegate.add_argument("--kind", choices=KINDS, default="task")
+    commands.add_parser("task", help="read a task and its result").add_argument("identifier")
+    commands.add_parser("retry", help="requeue a failed or expired task").add_argument("identifier")
+    run = commands.add_parser("run", help="run one queued task and persist its result")
+    run.add_argument("identifier")
+    run.add_argument("--workspace", type=Path, help="use a worktree from the same repository")
+    run.add_argument("--write", action="store_true", help="allow edits in a linked worktree")
+    run.add_argument("--timeout", type=int, default=180, help="seconds allowed for the agent")
+    worktree = commands.add_parser("worktree", help="create a detached worktree at a base revision")
+    worktree.add_argument("path", type=Path)
+    worktree.add_argument("--base", default="HEAD")
+    commands.add_parser("mcp", help="start the collaboration MCP stdio server").add_argument(
+        "--active-task", help=argparse.SUPPRESS)
+    commands.add_parser("mcp-config", help="print this identity's JSON MCP configuration")
+    return cli
+
+
+def execute(args):
+    values = vars(args).copy()
+    for name in ("command", "repo", "db", "actor"):
+        values.pop(name)
+    if args.command == "doctor":
+        return doctor()
+    if args.command == "serve":
+        from dashboard import serve_dashboard
+        try:
+            initial = root(args.repo)
+        except subprocess.CalledProcessError:
+            initial = None
+        serve_dashboard(args.db, initial, args.port, args.worktrees)
+        return
+
+    workspace = root(args.repo)
+    repo = repository(workspace)
+    store = Store(repo, args.actor, args.db, getattr(args, "active_task", None))
+    if args.command == "mcp":
+        serve(store)
+        return
+    if args.command == "mcp-config":
+        command, *arguments = mcp_command(workspace, args.actor, store.location)
+        return {"mcpServers": {"local_collab": {"command": command, "args": arguments}}}
+    if args.command == "worktree":
+        revision = git(workspace, "rev-parse", "--verify", "--end-of-options", args.base + "^{commit}")
+        destination = args.path.expanduser().resolve()
+        git(workspace, "worktree", "add", "--detach", "--", str(destination), revision)
+        return {"workspace": str(destination), "revision": revision}
+    if args.command == "run":
+        workspace = root(args.workspace) if args.workspace else workspace
+        if repository(workspace) != repo:
+            raise ValueError("Run workspace must belong to the selected repository")
+        if args.actor != "user":
+            raise ValueError("Run queued tasks as the user identity")
+        git_directory = Path(git(workspace, "rev-parse", "--absolute-git-dir")).resolve()
+        if args.write and git_directory == repo:
+            raise ValueError("Writable runs require a linked Git worktree")
+        with workspace_lock(git_directory, args.write):
+            return run_task(store, workspace, args.identifier, args.write, args.timeout)
+    if args.command == "retry" and args.actor != "user":
+        raise ValueError("Retry queued tasks as the user identity")
+    return getattr(store, args.command)(**values)
+
+
+def main():
+    args = parser().parse_args()
+    try:
+        result = execute(args)
+        if args.command not in ("mcp", "serve"):
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+    except subprocess.CalledProcessError as exc:
+        print(exc.stderr.strip() or str(exc), file=sys.stderr)
+        return 1
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

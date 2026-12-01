@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="local-collab-token" content="__LOCAL_TOKEN__">
+  <meta name="description" content="Coordinate local coding agents across your Git projects.">
+  <title>Local Collab</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="brand"><span class="brand-icon" aria-hidden="true"><i></i><i></i><i></i></span><span>Local Collab<small>Agent workspace</small></span></div>
+      <button class="new-run" id="new-run"><span aria-hidden="true">+</span> New run</button>
+      <nav aria-label="Workspace">
+        <button id="nav-workspace" class="nav active"><span aria-hidden="true">▧</span> Workspace</button>
+        <button id="nav-tools" class="nav"><span aria-hidden="true">⊞</span> Tools &amp; instructions</button>
+      </nav>
+      <div class="history-heading">Recent runs</div>
+      <div id="history" class="history"></div>
+      <footer><span class="status-dot"></span> Running on this Mac</footer>
+    </aside>
+    <main>
+      <header class="topbar">
+        <div id="breadcrumb">Workspace</div>
+        <div class="project-control"><label for="project">Project</label><select id="project"></select>
+          <button id="add-project" class="icon-button" title="Add a Git project" aria-label="Add a Git project">+</button></div>
+      </header>
+      <div id="notice" role="alert" hidden></div>
+      <div id="home" class="content">
+        <section class="intro">
+          <div class="tag"><span class="status-dot"></span> Local workspace</div>
+          <h1>One request.<br><em>Three agents.</em></h1>
+          <p>Get independent plans, shared reviews, and a verified Git diff in one run.</p>
+        </section>
+        <div class="home-grid">
+          <div>
+            <form id="compose" class="panel composer">
+              <label for="request" class="field-heading">What should the team work on?</label>
+              <textarea id="request" name="request" maxlength="12000" rows="4" required placeholder="Describe the change you want and how you’ll know it’s done…"></textarea>
+              <div class="composer-actions">
+                <button class="quiet" type="button" id="show-options" aria-expanded="false"><span aria-hidden="true">⊙</span> Run settings</button>
+                <button class="primary" type="submit"><span aria-hidden="true">▶</span> Start collaboration</button>
+              </div>
+              <div id="options" class="options" hidden>
+                <label>Base Git ref<input id="base" placeholder="HEAD" maxlength="240" autocomplete="off"></label>
+                <label>Verification command<input id="check" placeholder="npm test" maxlength="2000" autocomplete="off"></label>
+                <p class="muted">The check runs in the integration worktree. Every code run also checks its Git diff.</p>
+              </div>
+            </form>
+            <section class="flow panel" aria-label="Run workflow">
+              <h2>How the team works</h2>
+              <div class="flow-items">
+                <div><span>◫</span><b>Plan</b></div><i></i><div><span>◎</span><b>Critique</b></div><i></i>
+                <div><span>◇</span><b>Decide</b></div><i></i><div><span>⌘</span><b>Build</b></div><i></i>
+                <div><span>✓</span><b>Verify</b></div>
+              </div>
+            </section>
+          </div>
+          <aside class="panel roster"><h2>Agent team</h2><div id="roster"></div></aside>
+        </div>
+      </div>
+      <div id="run" class="content" hidden></div>
+      <div id="tools" class="content" hidden></div>
+    </main>
+  </div>
+  <dialog id="project-dialog">
+    <form id="project-form">
+      <header><h2>Add a Git project</h2><button class="icon-button" type="button" data-close="project-dialog" aria-label="Close">×</button></header>
+      <label for="project-path">Local checkout path</label>
+      <input id="project-path" required placeholder="~/Developer/my-project" autocomplete="off" spellcheck="false">
+      <p class="muted">Choose an existing Git checkout on this Mac.</p>
+      <button class="primary" type="submit">Add project</button>
+    </form>
+  </dialog>
+  <dialog id="detail-dialog"><div class="dialog-content">
+    <header><h2 id="detail-title"></h2><button class="icon-button" type="button" data-close="detail-dialog" aria-label="Close">×</button></header>
+    <pre id="detail-text"></pre>
+  </div></dialog>
+  <noscript>Enable JavaScript to use Local Collab in the browser.</noscript>
+</body>
+</html>
